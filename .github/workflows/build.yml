@@ -1,0 +1,492 @@
+name: Compilar APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Crear proyecto Flutter
+        run: |
+          flutter create --org com.example --project-name chat_links --platforms android app
+          cd app
+          rm -rf test
+          flutter pub add web_socket_channel http shared_preferences
+
+      - name: Escribir codigo de la app
+        working-directory: app
+        run: |
+          KT=android/app/src/main/kotlin/com/example/chat_links
+          mkdir -p $KT
+
+          cat > android/app/src/main/AndroidManifest.xml << 'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application
+                  android:label="Links del chat"
+                  android:name="${applicationName}"
+                  android:icon="@mipmap/ic_launcher">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop"
+                      android:taskAffinity=""
+                      android:theme="@style/LaunchTheme"
+                      android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+                      android:hardwareAccelerated="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <meta-data
+                          android:name="io.flutter.embedding.android.NormalTheme"
+                          android:resource="@style/NormalTheme"/>
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".KeepAliveService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Escucha del chat para abrir links"/>
+                  </service>
+                  <meta-data android:name="flutterEmbedding" android:value="2"/>
+              </application>
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.VIEW"/>
+                      <data android:scheme="https"/>
+                  </intent>
+              </queries>
+          </manifest>
+          EOF
+
+          cat > $KT/MainActivity.kt << 'EOF'
+          package com.example.chat_links
+
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.provider.Settings
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "chat_links/native")
+                      .setMethodCallHandler { call, result ->
+                          when (call.method) {
+                              "openUrl" -> {
+                                  val url = call.argument<String>("url")!!
+                                  try {
+                                      val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                      applicationContext.startActivity(intent)
+                                      result.success(true)
+                                  } catch (e: Exception) {
+                                      result.success(false)
+                                  }
+                              }
+                              "hasOverlay" -> result.success(
+                                  if (Build.VERSION.SDK_INT >= 23) Settings.canDrawOverlays(this) else true
+                              )
+                              "requestOverlay" -> {
+                                  if (Build.VERSION.SDK_INT >= 23) {
+                                      startActivity(
+                                          Intent(
+                                              Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                              Uri.parse("package:$packageName")
+                                          )
+                                      )
+                                  }
+                                  result.success(null)
+                              }
+                              "startService" -> {
+                                  if (Build.VERSION.SDK_INT >= 33) {
+                                      requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+                                  }
+                                  val i = Intent(this, KeepAliveService::class.java)
+                                  if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+                                  result.success(null)
+                              }
+                              "stopService" -> {
+                                  stopService(Intent(this, KeepAliveService::class.java))
+                                  result.success(null)
+                              }
+                              else -> result.notImplemented()
+                          }
+                      }
+              }
+          }
+          EOF
+
+          cat > $KT/KeepAliveService.kt << 'EOF'
+          package com.example.chat_links
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.IBinder
+
+          class KeepAliveService : Service() {
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val canalId = "escucha_chat"
+                  val builder = if (Build.VERSION.SDK_INT >= 26) {
+                      val nm = getSystemService(NotificationManager::class.java)
+                      nm.createNotificationChannel(
+                          NotificationChannel(canalId, "Escucha del chat", NotificationManager.IMPORTANCE_LOW)
+                      )
+                      Notification.Builder(this, canalId)
+                  } else {
+                      Notification.Builder(this)
+                  }
+                  val notif = builder
+                      .setContentTitle("Escuchando el chat")
+                      .setContentText("Abriendo links de usuarios permitidos")
+                      .setSmallIcon(android.R.drawable.ic_menu_view)
+                      .setOngoing(true)
+                      .build()
+
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  } else {
+                      startForeground(1, notif)
+                  }
+                  return START_STICKY
+              }
+          }
+          EOF
+
+          cat > lib/main.dart << 'EOF'
+          import 'dart:async';
+          import 'dart:convert';
+
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          import 'package:http/http.dart' as http;
+          import 'package:shared_preferences/shared_preferences.dart';
+          import 'package:web_socket_channel/web_socket_channel.dart';
+
+          const _native = MethodChannel('chat_links/native');
+
+          void main() => runApp(const MaterialApp(
+                debugShowCheckedModeBanner: false,
+                home: HomePage(),
+              ));
+
+          enum Plataforma { twitch, kick }
+
+          class HomePage extends StatefulWidget {
+            const HomePage({super.key});
+            @override
+            State<HomePage> createState() => _HomePageState();
+          }
+
+          class _HomePageState extends State<HomePage> {
+            final _canalCtrl = TextEditingController();
+            final _usuariosCtrl = TextEditingController();
+            Plataforma _plataforma = Plataforma.twitch;
+            ChatListener? _listener;
+            final List<String> _log = [];
+            final Map<String, DateTime> _abiertos = {};
+
+            static final _urlRegex =
+                RegExp(r'(?:https?://|www\.)[^\s<>"]+', caseSensitive: false);
+
+            bool get _activo => _listener != null;
+
+            Set<String> get _permitidos => _usuariosCtrl.text
+                .split(RegExp(r'[,\s]+'))
+                .map((u) => u.trim().toLowerCase().replaceAll('@', ''))
+                .where((u) => u.isNotEmpty)
+                .toSet();
+
+            @override
+            void initState() {
+              super.initState();
+              _cargar();
+            }
+
+            Future<void> _cargar() async {
+              final p = await SharedPreferences.getInstance();
+              setState(() {
+                _canalCtrl.text = p.getString('canal') ?? '';
+                _usuariosCtrl.text = p.getString('usuarios') ?? '';
+                _plataforma = Plataforma.values[p.getInt('plataforma') ?? 0];
+              });
+            }
+
+            Future<void> _guardar() async {
+              final p = await SharedPreferences.getInstance();
+              await p.setString('canal', _canalCtrl.text.trim());
+              await p.setString('usuarios', _usuariosCtrl.text.trim());
+              await p.setInt('plataforma', _plataforma.index);
+            }
+
+            Future<void> _iniciar() async {
+              final canal = _canalCtrl.text.trim().toLowerCase();
+              if (canal.isEmpty || _permitidos.isEmpty) {
+                _snack('Escribe el canal y al menos un usuario');
+                return;
+              }
+              final overlay = (await _native.invokeMethod<bool>('hasOverlay')) ?? false;
+              if (!overlay) {
+                _snack('Activa "Mostrar sobre otras apps" y vuelve a darle Iniciar');
+                await _native.invokeMethod('requestOverlay');
+                return;
+              }
+              await _guardar();
+              await _native.invokeMethod('startService');
+
+              final l = _plataforma == Plataforma.twitch
+                  ? TwitchListener(canal)
+                  : KickListener(canal);
+              l.onMessage = _onMessage;
+              l.onLog = _addLog;
+              setState(() => _listener = l);
+              await l.connect();
+            }
+
+            Future<void> _detener() async {
+              await _listener?.disconnect();
+              await _native.invokeMethod('stopService');
+              setState(() => _listener = null);
+              _addLog('Detenido');
+            }
+
+            void _onMessage(String user, String texto) {
+              if (!_permitidos.contains(user.toLowerCase())) return;
+
+              for (final m in _urlRegex.allMatches(texto)) {
+                var url = m.group(0)!.replaceAll(RegExp(r'[.,;:!?)\]]+$'), '');
+                if (!url.toLowerCase().startsWith('http')) url = 'https://$url';
+
+                final ultimo = _abiertos[url];
+                if (ultimo != null &&
+                    DateTime.now().difference(ultimo).inSeconds < 30) continue;
+                _abiertos[url] = DateTime.now();
+
+                _addLog('Link de $user: $url');
+                _native.invokeMethod('openUrl', {'url': url});
+              }
+            }
+
+            void _addLog(String s) {
+              if (!mounted) return;
+              setState(() {
+                _log.insert(0, s);
+                if (_log.length > 100) _log.removeLast();
+              });
+            }
+
+            void _snack(String s) =>
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(s)));
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                appBar: AppBar(title: const Text('Links del chat')),
+                body: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SegmentedButton<Plataforma>(
+                        segments: const [
+                          ButtonSegment(value: Plataforma.twitch, label: Text('Twitch')),
+                          ButtonSegment(value: Plataforma.kick, label: Text('Kick')),
+                        ],
+                        selected: {_plataforma},
+                        onSelectionChanged: _activo
+                            ? null
+                            : (s) => setState(() => _plataforma = s.first),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: _canalCtrl,
+                        enabled: !_activo,
+                        decoration: const InputDecoration(
+                          labelText: 'Canal (ej: ibai)',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: _usuariosCtrl,
+                        enabled: !_activo,
+                        decoration: const InputDecoration(
+                          labelText: 'Usuarios permitidos (separados por coma)',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      FilledButton(
+                        onPressed: _activo ? _detener : _iniciar,
+                        style: FilledButton.styleFrom(
+                          backgroundColor: _activo ? Colors.red : null,
+                        ),
+                        child: Text(_activo ? 'Detener' : 'Iniciar'),
+                      ),
+                      const SizedBox(height: 12),
+                      const Text('Registro', style: TextStyle(fontWeight: FontWeight.bold)),
+                      Expanded(
+                        child: ListView.builder(
+                          itemCount: _log.length,
+                          itemBuilder: (_, i) => Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 4),
+                            child: Text(_log[i], style: const TextStyle(fontSize: 13)),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+          }
+
+          abstract class ChatListener {
+            ChatListener(this.canal);
+            final String canal;
+
+            WebSocketChannel? _ws;
+            StreamSubscription? _sub;
+            bool _detenido = false;
+
+            void Function(String user, String texto)? onMessage;
+            void Function(String)? onLog;
+
+            Uri get uri;
+            Future<void> preparar() async {}
+            Future<void> alConectar();
+            void alRecibir(String data);
+
+            void send(String s) => _ws?.sink.add(s);
+
+            Future<void> connect() async {
+              _detenido = false;
+              await _sub?.cancel();
+              try {
+                await preparar();
+                _ws = WebSocketChannel.connect(uri);
+                await _ws!.ready;
+                _sub = _ws!.stream.listen(
+                  (d) => alRecibir(d as String),
+                  onDone: _reconectar,
+                  onError: (_) => _reconectar(),
+                  cancelOnError: true,
+                );
+                await alConectar();
+                onLog?.call('Conectado a $canal');
+              } on String catch (e) {
+                onLog?.call(e);
+              } catch (e) {
+                onLog?.call('Error: $e');
+                _reconectar();
+              }
+            }
+
+            void _reconectar() {
+              if (_detenido) return;
+              onLog?.call('Conexion perdida, reintentando en 5 s...');
+              Future.delayed(const Duration(seconds: 5), () {
+                if (!_detenido) connect();
+              });
+            }
+
+            Future<void> disconnect() async {
+              _detenido = true;
+              await _sub?.cancel();
+              await _ws?.sink.close();
+            }
+          }
+
+          class TwitchListener extends ChatListener {
+            TwitchListener(super.canal);
+
+            @override
+            Uri get uri => Uri.parse('wss://irc-ws.chat.twitch.tv:443');
+
+            @override
+            Future<void> alConectar() async {
+              send('PASS SCHMOOPIIE');
+              send('NICK justinfan${10000 + DateTime.now().millisecond}');
+              send('JOIN #$canal');
+            }
+
+            @override
+            void alRecibir(String data) {
+              for (final linea in data.split('\r\n')) {
+                if (linea.startsWith('PING')) {
+                  send('PONG :tmi.twitch.tv');
+                  continue;
+                }
+                final i = linea.indexOf(' PRIVMSG #');
+                final bang = linea.indexOf('!');
+                if (!linea.startsWith(':') || i == -1 || bang == -1) continue;
+                final user = linea.substring(1, bang);
+                final texto = linea.substring(linea.indexOf(' :', i) + 2);
+                onMessage?.call(user, texto);
+              }
+            }
+          }
+
+          class KickListener extends ChatListener {
+            KickListener(super.canal);
+
+            static const _pusherKey = '32cbd69e4b950bf97679';
+            int? _chatroomId;
+
+            @override
+            Uri get uri => Uri.parse(
+                'wss://ws-us2.pusher.com/app/$_pusherKey?protocol=7&client=js&version=8.4.0&flash=false');
+
+            @override
+            Future<void> preparar() async {
+              if (_chatroomId != null) return;
+              _chatroomId = int.tryParse(canal);
+              if (_chatroomId != null) return;
+
+              final r = await http.get(
+                Uri.parse('https://kick.com/api/v2/channels/$canal'),
+                headers: {'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json'},
+              );
+              if (r.statusCode != 200) {
+                throw 'Kick bloqueo la consulta (${r.statusCode}). '
+                    'Escribe el ID del chatroom en vez del nombre del canal.';
+              }
+              _chatroomId = jsonDecode(r.body)['chatroom']['id'] as int;
+            }
+
+            @override
+            Future<void> alConectar() async {
+              send(jso
