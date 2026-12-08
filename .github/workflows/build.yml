@@ -489,4 +489,41 @@ jobs:
 
             @override
             Future<void> alConectar() async {
-              send(jso
+              
+              send(jsonEncode({
+                'event': 'pusher:subscribe',
+                'data': {'auth': '', 'channel': 'chatrooms.$_chatroomId.v2'},
+              }));
+            }
+
+            @override
+            void alRecibir(String data) {
+              final msg = jsonDecode(data);
+              final evento = msg['event'];
+              if (evento == 'pusher:ping') {
+                send(jsonEncode({'event': 'pusher:pong', 'data': {}}));
+                return;
+              }
+              if (evento != r'App\Events\ChatMessageEvent') return;
+              final d = jsonDecode(msg['data']);
+              onMessage?.call(d['sender']['username'], d['content']);
+            }
+          }
+          EOF
+
+      - name: Compilar APK
+        working-directory: app
+        run: flutter build apk --release
+
+      - name: Subir APK (Actions)
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release
+          path: app/build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Publicar en Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Links del chat (build ${{ github.run_number }})
+          files: app/build/app/outputs/flutter-apk/app-release.apk
